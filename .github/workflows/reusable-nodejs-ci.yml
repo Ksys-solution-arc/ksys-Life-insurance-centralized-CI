@@ -71,11 +71,11 @@ jobs:
       BUILD_COMMAND: ${{ inputs.build-command }}
       TEST_COMMAND: ${{ inputs.test-command }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
 
@@ -110,7 +110,7 @@ jobs:
 
       - name: SonarQube analysis
         if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
-        uses: SonarSource/sonarqube-scan-action@v5
+        uses: SonarSource/sonarqube-scan-action@v8
         with:
           projectBaseDir: ${{ inputs.working-directory }}
           args: >
@@ -134,9 +134,9 @@ jobs:
     env:
       AUDIT_LEVEL: ${{ inputs.audit-level }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
 
@@ -155,7 +155,7 @@ jobs:
 
       - name: Publish audit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nodejs-npm-audit-${{ github.run_attempt }}
           path: ${{ inputs.working-directory }}/npm-audit.json
