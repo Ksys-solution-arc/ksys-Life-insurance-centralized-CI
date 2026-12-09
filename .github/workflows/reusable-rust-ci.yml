@@ -1,0 +1,142 @@
+# Reusable Rust CI: rustfmt, clippy, build, tests, optional SonarQube analysis and cargo-audit
+# (RustSec advisory database).
+name: Reusable Rust CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds Cargo.toml (for a monorepo, the service folder)
+        type: string
+        default: "."
+      toolchain:
+        type: string
+        default: stable
+      check-format:
+        type: boolean
+        default: true
+      clippy-deny-warnings:
+        description: Fail the build on any clippy warning
+        type: boolean
+        default: true
+      run-sonar:
+        description: Off by default; turn on only if your SonarQube edition analyses Rust
+        type: boolean
+        default: false
+      sonar-project-key:
+        description: SonarQube project key. Default is <owner>_<folder name>
+        type: string
+        default: ""
+      sonar-quality-gate:
+        type: boolean
+        default: true
+      run-dependency-scan:
+        type: boolean
+        default: true
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-test:
+    name: Format, lint, build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          components: rustfmt, clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ inputs.working-directory }}/target
+          key: cargo-${{ runner.os }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.working-directory)) }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Check formatting
+        if: inputs.check-format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        env:
+          DENY_WARNINGS: ${{ inputs.clippy-deny-warnings }}
+        run: |
+          if [ "$DENY_WARNINGS" = "true" ]; then
+            cargo clippy --all-targets -- -D warnings
+          else
+            cargo clippy --all-targets
+          fi
+
+      - name: Build
+        run: cargo build --locked --all-targets
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: SonarQube project key
+        id: key
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key }}
+        run: echo "value=${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_$(basename "$PWD")}" >> "$GITHUB_OUTPUT"
+
+      - name: SonarQube analysis
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: >
+            -Dsonar.projectKey=${{ steps.key.outputs.value }}
+            -Dsonar.exclusions=**/target/**
+            -Dsonar.qualitygate.wait=${{ inputs.sonar-quality-gate }}
+
+  dependency-scan:
+    name: Dependency scan (cargo-audit)
+    if: inputs.run-dependency-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.os }}-v1
+
+      - name: cargo audit
+        run: |
+          command -v cargo-audit >/dev/null || cargo install cargo-audit --locked
+          if [ ! -f Cargo.lock ]; then
+            echo "::warning title=No Cargo.lock::Commit Cargo.lock for services so builds are repeatable. Creating it for this run."
+            cargo generate-lockfile
+          fi
+          cargo audit

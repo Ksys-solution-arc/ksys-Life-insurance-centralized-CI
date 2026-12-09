@@ -1,0 +1,136 @@
+# Reusable Go CI: go vet, tests with race detector and coverage, SonarQube analysis and
+# govulncheck (the Go team's vulnerability scanner, which reports only reachable vulnerabilities).
+name: Reusable Go CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds go.mod (for a monorepo, the service folder)
+        type: string
+        default: "."
+      go-version:
+        description: Go version. Empty = the version in go.mod
+        type: string
+        default: ""
+      run-sonar:
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: SonarQube project key. Default is <owner>_<folder name>
+        type: string
+        default: ""
+      sonar-quality-gate:
+        type: boolean
+        default: true
+      run-dependency-scan:
+        type: boolean
+        default: true
+      govulncheck-version:
+        type: string
+        default: v1.1.4
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Vet, build, test and analyse
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          go-version-file: ${{ inputs.go-version == '' && format('{0}/go.mod', inputs.working-directory) || '' }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Check go.sum
+        run: |
+          if [ ! -f go.sum ]; then
+            echo "::warning title=No go.sum::Commit go.sum so builds are repeatable. Creating it for this run."
+            go mod tidy
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Test
+        run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+
+      - name: Publish coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage-${{ github.run_attempt }}
+          path: ${{ inputs.working-directory }}/coverage.out
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: SonarQube project key
+        id: key
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key }}
+        run: echo "value=${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_$(basename "$PWD")}" >> "$GITHUB_OUTPUT"
+
+      - name: SonarQube analysis
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: >
+            -Dsonar.projectKey=${{ steps.key.outputs.value }}
+            -Dsonar.sources=.
+            -Dsonar.exclusions=**/*_test.go
+            -Dsonar.tests=.
+            -Dsonar.test.inclusions=**/*_test.go
+            -Dsonar.go.coverage.reportPaths=coverage.out
+            -Dsonar.qualitygate.wait=${{ inputs.sonar-quality-gate }}
+
+      - name: SonarQube skipped
+        if: inputs.run-sonar && (env.SONAR_TOKEN == '' || env.SONAR_HOST_URL == '')
+        run: echo "::warning title=SonarQube skipped::SONAR_TOKEN or SONAR_HOST_URL is not set."
+
+  dependency-scan:
+    name: Dependency scan (govulncheck)
+    if: inputs.run-dependency-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      GOVULNCHECK_VERSION: ${{ inputs.govulncheck-version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          go-version-file: ${{ inputs.go-version == '' && format('{0}/go.mod', inputs.working-directory) || '' }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: govulncheck
+        run: |
+          [ -f go.sum ] || go mod tidy
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          govulncheck ./...

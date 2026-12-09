@@ -1,0 +1,20 @@
+# Example: call one language workflow directly with your own settings, without the
+# container scan. Useful for libraries, or to tune inputs that full CI does not expose.
+name: CI (custom)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    uses: Ksys-solution-arc/ksys-Life-insurance-Centralized-CI/.github/workflows/reusable-java-ci.yml@v1
+    with:
+      working-directory: customer-service
+      java-version: "21"
+      maven-args: -Pci
+      fail-on-cvss: 9 # only critical CVEs fail the build
+      sonar-quality-gate: false # report to SonarQube but do not block
+    secrets: inherit

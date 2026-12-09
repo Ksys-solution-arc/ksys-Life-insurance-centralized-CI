@@ -1,0 +1,229 @@
+# Reusable container security: builds the service's Docker image, scans it with Trivy for
+# vulnerable OS and language packages, checks the Dockerfile for misconfigurations, and can
+# push the image once the scan has passed: to GitHub Container Registry (ghcr) or to
+# Amazon ECR (signs in to AWS with GitHub OIDC, so no AWS keys are stored in GitHub).
+name: Reusable container security
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Docker build context (for a monorepo, the service folder)
+        type: string
+        default: "."
+      dockerfile:
+        description: Dockerfile path, relative to working-directory
+        type: string
+        default: Dockerfile
+      image-name:
+        description: Image name without registry or tag, such as customer-service
+        type: string
+        required: true
+      severity:
+        description: Severities that fail the scan
+        type: string
+        default: CRITICAL,HIGH
+      ignore-unfixed:
+        description: Ignore vulnerabilities that have no fixed version yet
+        type: boolean
+        default: true
+      fail-on-vulnerabilities:
+        type: boolean
+        default: true
+      scan-dockerfile:
+        description: Also check the Dockerfile for misconfigurations (Trivy config scan)
+        type: boolean
+        default: true
+      upload-sarif:
+        description: Send findings to the repository's Security tab (needs GitHub code scanning)
+        type: boolean
+        default: true
+      push:
+        description: Push the image after a passing scan
+        type: boolean
+        default: false
+      registry-type:
+        description: "Where to push: ghcr (GitHub Container Registry) or ecr (Amazon ECR)"
+        type: string
+        default: ghcr
+      registry:
+        description: Registry host for registry-type ghcr (ignored for ecr)
+        type: string
+        default: ghcr.io
+      aws-region:
+        description: AWS region of the ECR registry, such as ap-south-1 (ecr only)
+        type: string
+        default: ""
+      aws-role-arn:
+        description: IAM role that GitHub assumes through OIDC to push to ECR (ecr only)
+        type: string
+        default: ""
+      ecr-repository-prefix:
+        description: ECR repositories are named <prefix>/<image-name> (ecr only; empty for no prefix). They are created by Terraform, not by CI.
+        type: string
+        default: ksys-life
+    secrets:
+      REGISTRY_USERNAME:
+        description: Not needed for ghcr.io (GITHUB_TOKEN is used)
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+    outputs:
+      image:
+        description: Pushed image reference, empty when not pushed
+        value: ${{ jobs.build-scan.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-scan:
+    name: Build image and scan with Trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write # SARIF upload to the Security tab
+      packages: write # push to ghcr.io
+      id-token: write # OIDC sign-in to AWS for ECR (no AWS keys stored in GitHub)
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    env:
+      LOCAL_IMAGE: ${{ inputs.image-name }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.working-directory }}
+          file: ${{ inputs.working-directory }}/${{ inputs.dockerfile }}
+          tags: ${{ env.LOCAL_IMAGE }}
+          load: true
+          push: false
+          cache-from: type=gha,scope=${{ inputs.image-name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image-name }}
+
+      - name: Scan image (results in the log)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          severity: ${{ inputs.severity }}
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          vuln-type: os,library
+          exit-code: ${{ inputs.fail-on-vulnerabilities && '1' || '0' }}
+
+      - name: Scan image (SARIF report)
+        if: always() && inputs.upload-sarif
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: ${{ inputs.severity }}
+          ignore-unfixed: ${{ inputs.ignore-unfixed }}
+          exit-code: "0"
+
+      - name: Upload image findings to the Security tab
+        if: always() && inputs.upload-sarif && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true # private repositories without code scanning cannot accept SARIF
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image-${{ inputs.image-name }}
+
+      - name: Check Dockerfile
+        if: inputs.scan-dockerfile
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: ${{ inputs.working-directory }}/${{ inputs.dockerfile }}
+          format: table
+          severity: ${{ inputs.severity }}
+          exit-code: ${{ inputs.fail-on-vulnerabilities && '1' || '0' }}
+
+      - name: Check push settings
+        if: inputs.push
+        env:
+          REGISTRY_TYPE: ${{ inputs.registry-type }}
+          AWS_REGION: ${{ inputs.aws-region }}
+          AWS_ROLE_ARN: ${{ inputs.aws-role-arn }}
+        run: |
+          case "$REGISTRY_TYPE" in
+            ghcr) ;;
+            ecr)
+              if [ -z "$AWS_REGION" ] || [ -z "$AWS_ROLE_ARN" ]; then
+                echo "::error title=ECR settings missing::registry-type ecr needs aws-region and aws-role-arn (set the AWS_REGION and AWS_ROLE_ARN organization variables)"
+                exit 1
+              fi ;;
+            *) echo "::error title=Unknown registry type::'$REGISTRY_TYPE' is not ghcr or ecr"; exit 1 ;;
+          esac
+
+      # ---- GitHub Container Registry ----
+      - name: Log in to the registry
+        if: inputs.push && inputs.registry-type == 'ghcr'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME != '' && secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD != '' && secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      # ---- Amazon ECR ----
+      - name: Sign in to AWS (OIDC)
+        if: inputs.push && inputs.registry-type == 'ecr'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          role-session-name: gha-${{ inputs.image-name }}-${{ github.run_id }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        if: inputs.push && inputs.registry-type == 'ecr'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Check the ECR repository exists
+        if: inputs.push && inputs.registry-type == 'ecr'
+        env:
+          PREFIX: ${{ inputs.ecr-repository-prefix }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+        run: |
+          repo="${PREFIX:+${PREFIX}/}${IMAGE_NAME}"
+          if ! aws ecr describe-repositories --repository-names "$repo" >/dev/null 2>&1; then
+            echo "::error title=ECR repository missing::'$repo' does not exist in ${AWS_REGION}. ECR repositories are created by Terraform: add it there and apply."
+            exit 1
+          fi
+          echo "ECR repository $repo found"
+
+      # ---- Push (both registries) ----
+      - name: Push image
+        id: push
+        if: inputs.push
+        env:
+          REGISTRY_TYPE: ${{ inputs.registry-type }}
+          REGISTRY: ${{ inputs.registry }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          PREFIX: ${{ inputs.ecr-repository-prefix }}
+          IMAGE_NAME: ${{ inputs.image-name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$REGISTRY_TYPE" = "ecr" ]; then
+            # <account>.dkr.ecr.<region>.amazonaws.com/ksys-life/customer-service
+            target="${ECR_REGISTRY}/${PREFIX:+${PREFIX}/}${IMAGE_NAME}"
+          else
+            # ghcr.io/ksys-solution-arc/customer-service
+            owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+            target="${REGISTRY}/${owner}/${IMAGE_NAME}"
+          fi
+          short_sha="${GITHUB_SHA::7}"
+          docker tag "$LOCAL_IMAGE" "${target}:${short_sha}"
+          docker push "${target}:${short_sha}"
+          if [ "$GITHUB_REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+            docker tag "$LOCAL_IMAGE" "${target}:latest"
+            docker push "${target}:latest"
+          fi
+          echo "image=${target}:${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "Pushed \`${target}:${short_sha}\`" >> "$GITHUB_STEP_SUMMARY"

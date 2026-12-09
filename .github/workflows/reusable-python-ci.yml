@@ -1,0 +1,163 @@
+# Reusable Python CI: pip install, tests with coverage, SonarQube analysis and pip-audit.
+name: Reusable Python CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds requirements.txt (for a monorepo, the service folder)
+        type: string
+        default: "."
+      python-version:
+        type: string
+        default: "3.12"
+      requirements-file:
+        type: string
+        default: requirements.txt
+      extra-packages:
+        description: Extra packages for testing, installed after the requirements
+        type: string
+        default: pytest pytest-cov
+      test-command:
+        type: string
+        default: python -m pytest --cov=. --cov-report=xml:coverage.xml --junitxml=test-results.xml
+      coverage-report:
+        description: Cobertura XML coverage file for SonarQube, relative to working-directory
+        type: string
+        default: coverage.xml
+      run-sonar:
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: SonarQube project key. Default is <owner>_<folder name>
+        type: string
+        default: ""
+      sonar-quality-gate:
+        type: boolean
+        default: true
+      run-dependency-scan:
+        type: boolean
+        default: true
+      pip-audit-args:
+        description: Extra pip-audit arguments, such as --ignore-vuln GHSA-xxxx for an accepted risk
+        type: string
+        default: ""
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Install, test and analyse
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      REQUIREMENTS: ${{ inputs.requirements-file }}
+      EXTRA_PACKAGES: ${{ inputs.extra-packages }}
+      TEST_COMMAND: ${{ inputs.test-command }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+          cache-dependency-path: ${{ inputs.working-directory }}/${{ inputs.requirements-file }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r "$REQUIREMENTS"
+          # shellcheck disable=SC2086 # EXTRA_PACKAGES is a space-separated list
+          if [ -n "$EXTRA_PACKAGES" ]; then python -m pip install $EXTRA_PACKAGES; fi
+
+      - name: Test
+        run: bash -c "$TEST_COMMAND"
+
+      - name: Publish test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-test-results-${{ github.run_attempt }}
+          path: |
+            ${{ inputs.working-directory }}/test-results.xml
+            ${{ inputs.working-directory }}/${{ inputs.coverage-report }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: SonarQube project key
+        id: key
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key }}
+        run: echo "value=${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_$(basename "$PWD")}" >> "$GITHUB_OUTPUT"
+
+      - name: SonarQube analysis
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: >
+            -Dsonar.projectKey=${{ steps.key.outputs.value }}
+            -Dsonar.python.version=${{ inputs.python-version }}
+            -Dsonar.python.coverage.reportPaths=${{ inputs.coverage-report }}
+            -Dsonar.exclusions=**/.venv/**,**/__pycache__/**
+            -Dsonar.qualitygate.wait=${{ inputs.sonar-quality-gate }}
+
+      - name: SonarQube skipped
+        if: inputs.run-sonar && (env.SONAR_TOKEN == '' || env.SONAR_HOST_URL == '')
+        run: echo "::warning title=SonarQube skipped::SONAR_TOKEN or SONAR_HOST_URL is not set."
+
+  dependency-scan:
+    name: Dependency scan (pip-audit)
+    if: inputs.run-dependency-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      REQUIREMENTS: ${{ inputs.requirements-file }}
+      PIP_AUDIT_ARGS: ${{ inputs.pip-audit-args }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: pip-audit
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          # shellcheck disable=SC2086 # PIP_AUDIT_ARGS is intentionally split into words
+          pip-audit -r "$REQUIREMENTS" --desc on --format json --output pip-audit.json $PIP_AUDIT_ARGS || status=$?
+          {
+            echo "### pip-audit"
+            jq -r '[.dependencies[] | select((.vulns | length) > 0)] as $v
+                   | if ($v | length) == 0 then "No known vulnerable packages."
+                     else ("| Package | Version | Advisory | Fixed in |", "| --- | --- | --- | --- |",
+                           ($v[] | . as $d | .vulns[] | "| \($d.name) | \($d.version) | \(.id) | \(.fix_versions | join(", ")) |"))
+                     end' pip-audit.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
+
+      - name: Publish audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-pip-audit-${{ github.run_attempt }}
+          path: ${{ inputs.working-directory }}/pip-audit.json
+          if-no-files-found: ignore
+          retention-days: 14

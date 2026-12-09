@@ -1,0 +1,147 @@
+# Raises a pull request in the GitOps repository (ksys-life-insurance-app-gitops) that changes the
+# image tag of ONE service in ONE environment. Argo CD deploys it once the PR is approved and merged.
+#
+#   dev:  called by each service's CI after its image was pushed; the tag is that commit's SHA
+#   prod: called by the app repository's "Promote to prod" workflow; the tag is the one dev runs
+#         now, so only a version that was deployed and tested in dev can reach prod
+#
+# Signs in as the GitHub App "ksys-gitops-bot" (installed only on the GitOps repository, with
+# Contents and Pull requests: read & write). Approvals are enforced there by CODEOWNERS and the
+# branch ruleset on main, not here.
+name: Reusable GitOps PR
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: dev or prod
+        type: string
+        required: true
+      service:
+        description: Service key in environments/<env>/values.yaml, such as claims-service
+        type: string
+        required: true
+      tag:
+        description: "Image tag. Empty means: dev = this commit's short SHA, prod = the tag dev runs now"
+        type: string
+        default: ""
+      app-id:
+        description: App ID of the GitOps GitHub App (organization variable GITOPS_APP_ID)
+        type: string
+        required: true
+      deploy-repository:
+        description: GitOps repository in the same organization
+        type: string
+        default: ksys-life-insurance-app-gitops
+      auto-merge:
+        description: Turn on auto-merge for the PR (dev only; still waits for required approvals)
+        type: boolean
+        default: false
+    secrets:
+      GITOPS_APP_PRIVATE_KEY:
+        description: Private key of the GitOps GitHub App
+        required: true
+    outputs:
+      pull-request:
+        description: URL of the pull request, empty when nothing had to change
+        value: ${{ jobs.pull-request.outputs.url }}
+
+permissions: {}
+
+jobs:
+  pull-request:
+    name: ${{ inputs.environment }} PR for ${{ inputs.service }}
+    runs-on: ubuntu-latest
+    permissions: {} # all access comes from the GitHub App token, limited to the GitOps repository
+    outputs:
+      url: ${{ steps.pr.outputs.url }}
+    steps:
+      - name: GitHub App token (GitOps repository only)
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.deploy-repository }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the GitOps repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.deploy-repository }}
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Change the tag and open the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SERVICE: ${{ inputs.service }}
+          TAG_INPUT: ${{ inputs.tag }}
+          AUTO_MERGE: ${{ inputs.auto-merge }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          case "$ENVIRONMENT" in dev | prod) ;; *) fail "environment must be dev or prod, got: $ENVIRONMENT" ;; esac
+          file="environments/${ENVIRONMENT}/values.yaml"
+          [ -f "$file" ] || fail "$file not found in the GitOps repository"
+          current=$(yq ".services.\"${SERVICE}\".image.tag" "$file")
+          [ "$current" != "null" ] || fail "service ${SERVICE} is not in $file"
+
+          dev_tag=$(yq ".services.\"${SERVICE}\".image.tag" environments/dev/values.yaml)
+          if [ "$ENVIRONMENT" = "dev" ]; then
+            tag="${TAG_INPUT:-${SOURCE_SHA::7}}"
+          else
+            # prod only ever gets the version that is running in dev
+            tag="${TAG_INPUT:-$dev_tag}"
+            [ "$tag" = "$dev_tag" ] || fail "prod can only take the tag dev runs now (${dev_tag}), not ${tag}. Deploy it to dev first. To roll prod back, revert the earlier prod pull request."
+          fi
+          printf '%s' "$tag" | grep -Eq '^[0-9a-f]{7,40}$' || fail "tag must be a commit SHA (7-40 lowercase hex), got: $tag"
+
+          if [ "$current" = "$tag" ]; then
+            echo "${SERVICE} in ${ENVIRONMENT} already runs ${tag}; nothing to do" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="deploy/${ENVIRONMENT}/${SERVICE}-${tag}"
+          existing=$(gh pr list --head "$branch" --state open --json url --jq '.[0].url // ""')
+          if [ -n "$existing" ]; then
+            echo "Pull request already open: $existing" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "url=$existing" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          yq -i ".services.\"${SERVICE}\".image.tag = \"${tag}\"" "$file"
+
+          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "${ENVIRONMENT}: ${SERVICE} ${current} -> ${tag}"
+          git push --force origin "$branch" # deploy/* branches belong to this bot
+
+          if [ "$ENVIRONMENT" = "dev" ]; then
+            why="New image from [${SOURCE_REPO}@${SOURCE_SHA::7}](${GITHUB_SERVER_URL}/${SOURCE_REPO}/commit/${SOURCE_SHA}), built and scanned by [this CI run](${RUN_URL})."
+          else
+            why="Promotes the version **dev runs now** (requested by @${ACTOR} in [this run](${RUN_URL})). Approve only after it was tested in dev."
+          fi
+          # shellcheck disable=SC2016 # backticks are Markdown code spans, not command substitution
+          body=$(printf '%s\n\n| | |\n|---|---|\n| Service | `%s` |\n| Environment | **%s** |\n| From | `%s` |\n| To | `%s` |\n\nMerging deploys it (Argo CD). Rolling back = reverting this pull request.\n' \
+            "$why" "$SERVICE" "$ENVIRONMENT" "$current" "$tag")
+          url=$(gh pr create --base main --head "$branch" \
+            --title "${ENVIRONMENT}: ${SERVICE} -> ${tag}" --body "$body")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Opened $url" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          if [ "$AUTO_MERGE" = "true" ] && [ "$ENVIRONMENT" = "dev" ]; then
+            gh pr merge --auto --squash "$url" \
+              || echo "::warning::Could not turn on auto-merge (enable 'Allow auto-merge' in the GitOps repository settings)"
+          fi

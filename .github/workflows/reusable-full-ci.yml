@@ -1,0 +1,173 @@
+# Reusable full CI: the one workflow each service calls. It runs the CI for the service's
+# language, then builds and scans the container image.
+#
+#   language: java | dotnet | nodejs | python | go | rust
+name: Reusable full CI
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: java, dotnet, nodejs, python, go or rust
+        type: string
+        required: true
+      service-name:
+        description: Used for the image name and the SonarQube key, such as customer-service
+        type: string
+        required: true
+      working-directory:
+        description: Service folder (for a monorepo) or "."
+        type: string
+        default: "."
+      run-sonar:
+        description: Run SonarQube analysis (Rust is always off unless set in reusable-rust-ci)
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: Default is <owner>_<service-name>
+        type: string
+        default: ""
+      run-dependency-scan:
+        type: boolean
+        default: true
+      run-container-scan:
+        type: boolean
+        default: true
+      push-image:
+        description: Push the image after a passing scan (typically only on the main branch)
+        type: boolean
+        default: false
+      registry-type:
+        description: "Where to push: ghcr or ecr"
+        type: string
+        default: ghcr
+      registry:
+        description: Registry host for registry-type ghcr
+        type: string
+        default: ghcr.io
+      aws-region:
+        description: AWS region of the ECR registry (ecr only), such as ap-south-1
+        type: string
+        default: ""
+      aws-role-arn:
+        description: IAM role assumed through GitHub OIDC to push to ECR (ecr only)
+        type: string
+        default: ""
+      ecr-repository-prefix:
+        description: ECR repositories are named <prefix>/<service-name>
+        type: string
+        default: ksys-life
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      sonar-key: ${{ steps.plan.outputs.sonar-key }}
+    steps:
+      - id: plan
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          SERVICE: ${{ inputs.service-name }}
+          SONAR_KEY: ${{ inputs.sonar-project-key }}
+          FOLDER: ${{ inputs.working-directory }}
+        run: |
+          case "$LANGUAGE" in
+            java|dotnet|nodejs|python|go|rust) ;;
+            *) echo "::error title=Unknown language::'$LANGUAGE' is not one of java, dotnet, nodejs, python, go, rust"; exit 1 ;;
+          esac
+          echo "sonar-key=${SONAR_KEY:-${GITHUB_REPOSITORY_OWNER}_${SERVICE}}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${SERVICE}"
+            echo "Language: **${LANGUAGE}** · folder: \`${FOLDER}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  java:
+    needs: plan
+    if: inputs.language == 'java'
+    uses: ./.github/workflows/reusable-java-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      run-sonar: ${{ inputs.run-sonar }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  dotnet:
+    needs: plan
+    if: inputs.language == 'dotnet'
+    uses: ./.github/workflows/reusable-dotnet-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      run-sonar: ${{ inputs.run-sonar }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  nodejs:
+    needs: plan
+    if: inputs.language == 'nodejs'
+    uses: ./.github/workflows/reusable-nodejs-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      run-sonar: ${{ inputs.run-sonar }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  python:
+    needs: plan
+    if: inputs.language == 'python'
+    uses: ./.github/workflows/reusable-python-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      run-sonar: ${{ inputs.run-sonar }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  go:
+    needs: plan
+    if: inputs.language == 'go'
+    uses: ./.github/workflows/reusable-go-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      run-sonar: ${{ inputs.run-sonar }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  rust:
+    needs: plan
+    if: inputs.language == 'rust'
+    uses: ./.github/workflows/reusable-rust-ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      sonar-project-key: ${{ needs.plan.outputs.sonar-key }}
+      run-dependency-scan: ${{ inputs.run-dependency-scan }}
+    secrets: inherit
+
+  container:
+    name: Container security
+    # Runs after whichever language job ran; skipped jobs don't block it, failed ones do.
+    needs: [java, dotnet, nodejs, python, go, rust]
+    if: ${{ !failure() && !cancelled() && inputs.run-container-scan }}
+    permissions:
+      contents: read
+      security-events: write
+      packages: write
+      id-token: write # AWS OIDC sign-in for ECR
+    uses: ./.github/workflows/reusable-container-security.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      image-name: ${{ inputs.service-name }}
+      push: ${{ inputs.push-image }}
+      registry-type: ${{ inputs.registry-type }}
+      registry: ${{ inputs.registry }}
+      aws-region: ${{ inputs.aws-region }}
+      aws-role-arn: ${{ inputs.aws-role-arn }}
+      ecr-repository-prefix: ${{ inputs.ecr-repository-prefix }}
+    secrets: inherit

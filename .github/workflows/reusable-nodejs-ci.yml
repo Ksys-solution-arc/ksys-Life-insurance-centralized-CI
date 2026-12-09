@@ -1,0 +1,163 @@
+# Reusable Node.js CI: npm install, lint, build, tests, SonarQube analysis and npm audit.
+name: Reusable Node.js CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds package.json (for a monorepo, the service folder)
+        type: string
+        default: "."
+      node-version:
+        type: string
+        default: "22"
+      install-command:
+        description: Empty = npm ci when package-lock.json exists, otherwise npm install
+        type: string
+        default: ""
+      lint-command:
+        description: Optional, such as npm run lint
+        type: string
+        default: ""
+      build-command:
+        type: string
+        default: npm run build --if-present
+      test-command:
+        type: string
+        default: npm test
+      coverage-report:
+        description: LCOV file for SonarQube, relative to working-directory, such as coverage/lcov.info
+        type: string
+        default: ""
+      run-sonar:
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: SonarQube project key. Default is <owner>_<folder name>
+        type: string
+        default: ""
+      sonar-quality-gate:
+        type: boolean
+        default: true
+      run-dependency-scan:
+        type: boolean
+        default: true
+      audit-level:
+        description: Fail npm audit at or above this level (low, moderate, high, critical)
+        type: string
+        default: high
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Install, build, test and analyse
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      INSTALL_COMMAND: ${{ inputs.install-command }}
+      LINT_COMMAND: ${{ inputs.lint-command }}
+      BUILD_COMMAND: ${{ inputs.build-command }}
+      TEST_COMMAND: ${{ inputs.test-command }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install dependencies
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            bash -c "$INSTALL_COMMAND"
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            echo "::warning title=No package-lock.json::Commit package-lock.json so builds are repeatable. Using npm install."
+            npm install
+          fi
+
+      - name: Lint
+        if: inputs.lint-command != ''
+        run: bash -c "$LINT_COMMAND"
+
+      - name: Build
+        if: inputs.build-command != ''
+        run: bash -c "$BUILD_COMMAND"
+
+      - name: Test
+        run: bash -c "$TEST_COMMAND"
+
+      - name: SonarQube project key
+        id: key
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key }}
+        run: echo "value=${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_$(basename "$PWD")}" >> "$GITHUB_OUTPUT"
+
+      - name: SonarQube analysis
+        if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: >
+            -Dsonar.projectKey=${{ steps.key.outputs.value }}
+            -Dsonar.exclusions=**/node_modules/**,**/dist/**,**/coverage/**
+            -Dsonar.qualitygate.wait=${{ inputs.sonar-quality-gate }}
+            ${{ inputs.coverage-report != '' && format('-Dsonar.javascript.lcov.reportPaths={0}', inputs.coverage-report) || '' }}
+
+      - name: SonarQube skipped
+        if: inputs.run-sonar && (env.SONAR_TOKEN == '' || env.SONAR_HOST_URL == '')
+        run: echo "::warning title=SonarQube skipped::SONAR_TOKEN or SONAR_HOST_URL is not set."
+
+  dependency-scan:
+    name: Dependency scan (npm audit)
+    if: inputs.run-dependency-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      AUDIT_LEVEL: ${{ inputs.audit-level }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: npm audit
+        run: |
+          if [ ! -f package-lock.json ]; then
+            # npm audit needs a lockfile; create one without installing anything.
+            npm install --package-lock-only --ignore-scripts
+          fi
+          npm audit --json > npm-audit.json || true
+          {
+            echo "### npm audit"
+            jq -r '.metadata.vulnerabilities | "Critical: \(.critical) · High: \(.high) · Moderate: \(.moderate) · Low: \(.low)"' npm-audit.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          npm audit --audit-level="$AUDIT_LEVEL" --omit=dev
+
+      - name: Publish audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nodejs-npm-audit-${{ github.run_attempt }}
+          path: ${{ inputs.working-directory }}/npm-audit.json
+          if-no-files-found: ignore
+          retention-days: 14

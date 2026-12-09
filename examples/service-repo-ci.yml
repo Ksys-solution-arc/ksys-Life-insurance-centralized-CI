@@ -1,0 +1,31 @@
+# Example caller for a service that has its own repository (one service per repo).
+# Copy to <service-repo>/.github/workflows/ci.yml and set language and service-name.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write # Trivy findings in the Security tab
+  packages: write # only used if registry-type is ghcr
+  id-token: write # GitHub OIDC sign-in to AWS for the ECR push
+
+jobs:
+  ci:
+    uses: Ksys-solution-arc/ksys-Life-insurance-Centralized-CI/.github/workflows/reusable-full-ci.yml@v1
+    with:
+      language: java # java | dotnet | nodejs | python | go | rust
+      service-name: customer-service
+      push-image: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      registry-type: ecr
+      aws-region: ${{ vars.AWS_REGION }} # organization variable, e.g. ap-south-1
+      aws-role-arn: ${{ vars.AWS_ROLE_ARN }} # organization variable, from Terraform output
+    secrets: inherit

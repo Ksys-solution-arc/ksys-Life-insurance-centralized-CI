@@ -1,0 +1,203 @@
+# Reusable .NET CI: restore, build, tests with Coverlet coverage, SonarQube analysis
+# (dotnet-sonarscanner) and a NuGet vulnerability scan.
+name: Reusable .NET CI
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds the .sln or .csproj (for a monorepo, the service folder)
+        type: string
+        default: "."
+      project:
+        description: Solution or project file to build, relative to working-directory. Empty = the one in the folder
+        type: string
+        default: ""
+      test-project:
+        description: Test project or solution to run, relative to working-directory. Empty = run dotnet test on the project above
+        type: string
+        default: ""
+      dotnet-version:
+        type: string
+        default: "8.0.x"
+      configuration:
+        type: string
+        default: Release
+      run-sonar:
+        type: boolean
+        default: true
+      sonar-project-key:
+        description: SonarQube project key. Default is <owner>_<folder name>
+        type: string
+        default: ""
+      sonar-quality-gate:
+        type: boolean
+        default: true
+      run-dependency-scan:
+        type: boolean
+        default: true
+      fail-on-severity:
+        description: Fail the NuGet scan at or above this severity (low, moderate, high, critical)
+        type: string
+        default: high
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: Restore, build, test and analyse
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+      PROJECT: ${{ inputs.project }}
+      TEST_PROJECT: ${{ inputs.test-project }}
+      CONFIGURATION: ${{ inputs.configuration }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Decide whether SonarQube runs
+        id: sonar
+        env:
+          RUN_SONAR: ${{ inputs.run-sonar }}
+        run: |
+          if [ "$RUN_SONAR" = "true" ] && [ -n "$SONAR_TOKEN" ] && [ -n "$SONAR_HOST_URL" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            if [ "$RUN_SONAR" = "true" ]; then
+              echo "::warning title=SonarQube skipped::SONAR_TOKEN or SONAR_HOST_URL is not set."
+            fi
+          fi
+
+      - name: Set up Java for the SonarQube scanner
+        if: steps.sonar.outputs.enabled == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Begin SonarQube analysis
+        if: steps.sonar.outputs.enabled == 'true'
+        env:
+          SONAR_PROJECT_KEY: ${{ inputs.sonar-project-key }}
+          QUALITY_GATE: ${{ inputs.sonar-quality-gate }}
+        run: |
+          dotnet tool install --global dotnet-sonarscanner
+          key="${SONAR_PROJECT_KEY:-${GITHUB_REPOSITORY_OWNER}_$(basename "$PWD")}"
+          dotnet sonarscanner begin \
+            /k:"$key" \
+            /d:sonar.host.url="$SONAR_HOST_URL" \
+            /d:sonar.token="$SONAR_TOKEN" \
+            /d:sonar.cs.opencover.reportsPaths="**/coverage.opencover.xml" \
+            /d:sonar.qualitygate.wait="$QUALITY_GATE"
+
+      - name: Restore
+        run: dotnet restore ${PROJECT:+"$PROJECT"}
+
+      - name: Build
+        run: dotnet build ${PROJECT:+"$PROJECT"} --no-restore --configuration "$CONFIGURATION"
+
+      - name: Test
+        run: |
+          if [ -z "$TEST_PROJECT" ] && ! grep -rlq "Microsoft.NET.Test.Sdk" --include="*.csproj" .; then
+            echo "::notice title=No tests::No test project found (none references Microsoft.NET.Test.Sdk). Add one, or set test-project."
+            exit 0
+          fi
+          target="${TEST_PROJECT:-$PROJECT}"
+          dotnet test ${target:+"$target"} --no-restore --configuration "$CONFIGURATION" \
+            --logger trx --results-directory TestResults \
+            --collect:"XPlat Code Coverage;Format=opencover"
+
+      - name: End SonarQube analysis
+        if: steps.sonar.outputs.enabled == 'true'
+        run: dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN"
+
+      - name: Publish test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-test-results-${{ github.run_attempt }}
+          path: ${{ inputs.working-directory }}/TestResults/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  dependency-scan:
+    name: Dependency scan (NuGet vulnerabilities)
+    if: inputs.run-dependency-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      FAIL_ON: ${{ inputs.fail-on-severity }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - name: Restore
+        run: dotnet restore ${PROJECT:+"$PROJECT"}
+
+      - name: Scan NuGet packages (direct and transitive)
+        run: |
+          dotnet list ${PROJECT:+"$PROJECT"} package --vulnerable --include-transitive --format json > nuget-vulnerabilities.json
+          rank() { case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in low) echo 1;; moderate) echo 2;; high) echo 3;; critical) echo 4;; *) echo 0;; esac; }
+          threshold=$(rank "$FAIL_ON")
+          jq -r '[.projects[]?.frameworks[]? | (.topLevelPackages[]?, .transitivePackages[]?) | . as $p
+                  | .vulnerabilities[]? | [$p.id, $p.resolvedVersion, .severity, .advisoryurl]] | unique | .[] | @tsv' \
+            nuget-vulnerabilities.json > findings.tsv
+          {
+            echo "### NuGet vulnerability scan"
+            if [ ! -s findings.tsv ]; then
+              echo "No known vulnerable packages."
+            else
+              echo "| Package | Version | Severity | Advisory |"
+              echo "| --- | --- | --- | --- |"
+              while IFS=$'\t' read -r id ver sev url; do echo "| $id | $ver | $sev | $url |"; done < findings.tsv
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          failing=0
+          while IFS=$'\t' read -r id ver sev url; do
+            if [ "$(rank "$sev")" -ge "$threshold" ]; then
+              echo "::error title=Vulnerable package::$id $ver ($sev) $url"
+              failing=$((failing + 1))
+            fi
+          done < findings.tsv
+          if [ "$failing" -gt 0 ]; then
+            echo "$failing package(s) at or above '$FAIL_ON' severity."
+            exit 1
+          fi
+
+      - name: Publish scan result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-nuget-scan-${{ github.run_attempt }}
+          path: ${{ inputs.working-directory }}/nuget-vulnerabilities.json
+          if-no-files-found: ignore
+          retention-days: 14
