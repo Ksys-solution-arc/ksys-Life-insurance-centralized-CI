@@ -159,9 +159,11 @@ jobs:
           else
             echo "::warning title=No NVD API key::Set the NVD_API_KEY secret; without it the database download is very slow."
           fi
+          # OSS Index analyzer off: since Sept 2025 Sonatype requires an account token for it. The NVD database (with our API key) is still checked.
           mvn -B -ntp "org.owasp:dependency-check-maven:${DC_VERSION}:check" \
             -DfailBuildOnCVSS="$FAIL_ON_CVSS" \
             -Dformats=HTML,JSON,SARIF \
+            -DossindexAnalyzerEnabled=false \
             "${key_arg[@]}"
 
       - name: Publish dependency report
