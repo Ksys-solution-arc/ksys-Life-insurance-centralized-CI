@@ -1,2 +1,2 @@
-# Every infrastructure change must be approved by the code owner:
+# Every change to the shared pipelines affects all services: the code owner must approve it.
 * @Yaathvik2020
