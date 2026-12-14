@@ -1,3 +1,2 @@
-# Every change to the shared pipelines needs a review from the platform team.
-# The team must exist in the Ksys-solution-arc organization (Organization › Teams).
-*  @Ksys-solution-arc/platform-team
+# Every infrastructure change must be approved by the code owner:
+* @Yaathvik2020
