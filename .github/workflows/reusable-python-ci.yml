@@ -106,7 +106,7 @@ jobs:
 
       - name: SonarQube analysis
         if: inputs.run-sonar && env.SONAR_TOKEN != '' && env.SONAR_HOST_URL != ''
-        uses: SonarSource/sonarqube-scan-action@v8
+        uses: SonarSource/sonarqube-scan-action@v9
         with:
           projectBaseDir: ${{ inputs.working-directory }}
           args: >
