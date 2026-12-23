@@ -129,7 +129,7 @@ jobs:
 
       - name: Upload image findings to the Security tab
         if: always() && inputs.upload-sarif && hashFiles('trivy-image.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true # private repositories without code scanning cannot accept SARIF
         with:
           sarif_file: trivy-image.sarif
